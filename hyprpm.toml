@@ -1,0 +1,12 @@
+[repository]
+name = "hyprgroups"
+authors = ["rolandtk"]
+
+[hyprgroups]
+description = "Window group management with improved groupbar for Hyprland"
+authors = ["rolandtk"]
+output = "build/libhyprgroups.so"
+build = [
+  "cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -B build",
+  "cmake --build build --parallel",
+]
