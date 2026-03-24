@@ -4,6 +4,9 @@
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/view/Group.hpp>
 #include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/Workspace.hpp>
+#include <hyprland/src/layout/space/Space.hpp>
+#include <hyprland/src/layout/target/Target.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/managers/KeybindManager.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
@@ -13,11 +16,18 @@
 
 #include <algorithm>
 #include <dlfcn.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 static HANDLE              PHANDLE         = nullptr;
 static CFunctionHook*      g_applyDecoHook = nullptr;
 static CHyprSignalListener configListener;
+
+// Per-workspace cache of tab order from the last destroyed group.
+// Used to restore the same tab order on re-group instead of re-sorting by position
+// (which is non-deterministic because destroy() re-tiles at mouse-cursor-dependent positions).
+static std::unordered_map<WORKSPACEID, std::vector<PHLWINDOWREF>> s_tabOrderCache;
 
 
 // Hook of CGroup::applyWindowDecosAndUpdates.
@@ -34,28 +44,41 @@ static void hkApplyWindowDecosAndUpdates(void* thisptr, PHLWINDOW x) {
     }
 }
 
+// Collect tiled windows on a workspace sorted by the layout's logical geometry.
+// Uses ITarget::position() which is the layout algorithm's own assigned box —
+// not pixel/rendering coordinates, deterministic after any layout recalculation.
 static std::vector<PHLWINDOW> tiledOnWorkspace(WORKSPACEID wsid) {
-    std::vector<PHLWINDOW> result;
-    for (auto& w : g_pCompositor->m_windows) {
-        if (!w || !w->m_isMapped || w->isHidden() || w->m_isFloating)
+    auto ws = g_pCompositor->getWorkspaceByID(wsid);
+    if (!ws || !ws->m_space)
+        return {};
+
+    std::vector<std::pair<CBox, PHLWINDOW>> items;
+    for (auto& tref : ws->m_space->targets()) {
+        auto target = tref.lock();
+        if (!target)
             continue;
-        if (w->workspaceID() != wsid)
+        auto w = target->window();
+        if (!w || !w->m_isMapped || w->isHidden() || w->m_isFloating)
             continue;
         if (w->m_groupRules & Desktop::View::GROUP_DENY)
             continue;
-        result.push_back(w);
+        items.push_back({target->position(), w});
     }
 
-    std::sort(result.begin(), result.end(), [](const PHLWINDOW& a, const PHLWINDOW& b) {
-        const auto posA = a->m_realPosition->goal();
-        const auto posB = b->m_realPosition->goal();
-        if (posA.y != posB.y)
-            return posA.y < posB.y;
-        if (posA.x != posB.x)
-            return posA.x < posB.x;
-        return a.get() < b.get(); // stable tiebreaker
+    // Reading order: top-to-bottom, left-to-right. Matches dwindle tree
+    // traversal (children[0] = left/top, children[1] = right/bottom).
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        if (a.first.y != b.first.y)
+            return a.first.y < b.first.y;
+        if (a.first.x != b.first.x)
+            return a.first.x < b.first.x;
+        return false;
     });
 
+    std::vector<PHLWINDOW> result;
+    result.reserve(items.size());
+    for (auto& [box, w] : items)
+        result.push_back(w);
     return result;
 }
 
@@ -108,9 +131,50 @@ static SDispatchResult groupAll(std::string args) {
         }
     }
 
-    // Already fully grouped — no-op
-    if (looseWindows.empty() && otherGroups.empty() && primaryGroup)
+    // Already fully grouped — toggle: ungroup everything.
+    if (looseWindows.empty() && otherGroups.empty() && primaryGroup) {
+        // Cache the tab order for deterministic re-grouping.
+        std::vector<PHLWINDOWREF> savedOrder;
+        for (const auto& wref : primaryGroup->windows())
+            savedOrder.push_back(wref);
+        s_tabOrderCache[WSID] = std::move(savedOrder);
+
+        auto focusedWindow = PWINDOW;
+
+        primaryGroup->destroy();
+
+        // Restore focus — destroy() may have cleared it
+        if (focusedWindow)
+            Desktop::focusState()->rawWindowFocus(focusedWindow, Desktop::FOCUS_REASON_KEYBIND);
+
         return {};
+    }
+
+    // Treat solo groups as loose windows — don't let a 1-member group
+    // become the primary and shift tab order on subsequent groupall calls
+    if (primaryGroup && primaryGroupSize <= 1) {
+        for (const auto& wref : primaryGroup->windows()) {
+            auto w = wref.lock();
+            if (w)
+                looseWindows.push_back(w);
+        }
+        primaryGroup->destroy();
+        primaryGroup     = nullptr;
+        primaryGroupSize = 0;
+    }
+    for (auto it = otherGroups.begin(); it != otherGroups.end();) {
+        if ((*it)->size() <= 1) {
+            for (const auto& wref : (*it)->windows()) {
+                auto w = wref.lock();
+                if (w)
+                    looseWindows.push_back(w);
+            }
+            (*it)->destroy();
+            it = otherGroups.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     // If there's an existing primary group, merge loose windows and other groups into it.
     // This preserves the primary group's tab order.
@@ -132,17 +196,45 @@ static SDispatchResult groupAll(std::string args) {
             primaryGroup->add(w);
         }
 
-        // Preserve focus
-        if (primaryGroup->has(PWINDOW)) {
+        // Show the focused window's tab without changing tab order
+        if (primaryGroup->has(PWINDOW))
             primaryGroup->setCurrent(PWINDOW);
-            Desktop::focusState()->rawWindowFocus(PWINDOW, Desktop::FOCUS_REASON_KEYBIND);
-        }
 
         return {};
     }
 
-    // No existing group — create fresh from all loose windows (sorted by position)
-    auto windows = tiledOnWorkspace(WSID);
+    // No existing group — check for cached tab order from previous ungroup,
+    // otherwise create fresh with spatial sort.
+    std::vector<PHLWINDOW> windows;
+
+    auto cacheIt = s_tabOrderCache.find(WSID);
+    if (cacheIt != s_tabOrderCache.end()) {
+        auto currentTiled = tiledOnWorkspace(WSID);
+        std::unordered_set<Desktop::View::CWindow*> currentSet;
+        for (auto& w : currentTiled)
+            currentSet.insert(w.get());
+
+        // Validate cache: same windows still present?
+        std::vector<PHLWINDOW> cached;
+        bool valid = true;
+        for (auto& wref : cacheIt->second) {
+            auto w = wref.lock();
+            if (!w || currentSet.find(w.get()) == currentSet.end()) {
+                valid = false;
+                break;
+            }
+            cached.push_back(w);
+        }
+
+        if (valid && cached.size() == currentTiled.size())
+            windows = std::move(cached);
+        else
+            windows = std::move(currentTiled);
+
+        s_tabOrderCache.erase(cacheIt);
+    } else {
+        windows = tiledOnWorkspace(WSID);
+    }
 
     if (windows.size() <= 1)
         return {.success = false, .error = "need at least 2 tiled windows to group"};
@@ -156,13 +248,9 @@ static SDispatchResult groupAll(std::string args) {
     if (!group)
         return {.success = false, .error = "failed to create group"};
 
-    if (group->has(PWINDOW)) {
+    // Show the focused window's tab
+    if (group->has(PWINDOW))
         group->setCurrent(PWINDOW);
-        Desktop::focusState()->rawWindowFocus(PWINDOW, Desktop::FOCUS_REASON_KEYBIND);
-    } else if (auto head = group->head()) {
-        group->setCurrent(head);
-        Desktop::focusState()->rawWindowFocus(head, Desktop::FOCUS_REASON_KEYBIND);
-    }
 
     return {};
 }
