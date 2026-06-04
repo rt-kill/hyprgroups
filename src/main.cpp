@@ -20,9 +20,10 @@
 #include <unordered_set>
 #include <vector>
 
-static HANDLE              PHANDLE         = nullptr;
-static CFunctionHook*      g_applyDecoHook = nullptr;
+static HANDLE              PHANDLE               = nullptr;
+static CFunctionHook*      g_applyDecoHook       = nullptr;
 static CHyprSignalListener configListener;
+static CHyprSignalListener workspaceRemovedListener;
 
 // Per-workspace cache of tab order from the last destroyed group.
 // Used to restore the same tab order on re-group instead of re-sorting by position
@@ -85,8 +86,10 @@ static std::vector<PHLWINDOW> tiledOnWorkspace(WORKSPACEID wsid) {
 static SDispatchResult groupAll(std::string args) {
     static auto PIGNOREGROUPLOCK = CConfigValue<Hyprlang::INT>("binds:ignore_group_lock");
 
-    if (!*PIGNOREGROUPLOCK && g_pKeybindManager->m_groupsLocked)
+    if (!*PIGNOREGROUPLOCK && g_pKeybindManager->m_groupsLocked) {
+        HyprlandAPI::addNotification(PHANDLE, "[hyprgroups] groups are locked", CHyprColor{1.0, 0.5, 0.0, 1.0}, 3000);
         return {.success = false, .error = "groups are locked"};
+    }
 
     const auto PWINDOW = Desktop::focusState()->window();
     if (!PWINDOW)
@@ -236,8 +239,10 @@ static SDispatchResult groupAll(std::string args) {
         windows = tiledOnWorkspace(WSID);
     }
 
-    if (windows.size() <= 1)
+    if (windows.size() <= 1) {
+        HyprlandAPI::addNotification(PHANDLE, "[hyprgroups] need at least 2 tiled windows to group", CHyprColor{1.0, 0.5, 0.0, 1.0}, 3000);
         return {.success = false, .error = "need at least 2 tiled windows to group"};
+    }
 
     std::vector<PHLWINDOWREF> refs;
     refs.reserve(windows.size());
@@ -267,8 +272,9 @@ static SDispatchResult toggleGroup(std::string args) {
         g_pCompositor->setWindowFullscreenInternal(PWINDOW, FSMODE_NONE);
 
     if (!PWINDOW->m_group) {
-        // Not in a group — create a 1-member group (same as native)
-        PWINDOW->m_group = Desktop::View::CGroup::create({PWINDOW});
+        // Not in a group — create a 1-member group (same as native).
+        // CGroup::create -> init() sets w->m_group internally.
+        Desktop::View::CGroup::create({PWINDOW});
     } else if (PWINDOW->m_group->size() <= 1) {
         // Solo group — destroy it (same as native)
         PWINDOW->m_group->destroy();
@@ -308,6 +314,22 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[hyprgroups] hyprland version mismatch");
     }
 #endif
+
+    // Mutual exclusion: splay ships its own groupbar replacement. Loading
+    // both plugins causes undefined behavior (both hook the same function
+    // and fight over DECORATION_GROUPBAR). Detect splay's bar display name
+    // on any existing window and refuse to load.
+    for (auto& w : g_pCompositor->m_windows) {
+        if (!w)
+            continue;
+        for (const auto& deco : w->m_windowDecorations) {
+            if (deco->getDecorationType() == DECORATION_GROUPBAR && deco->getDisplayName() == "SplayBar") {
+                HyprlandAPI::addNotification(PHANDLE, "[hyprgroups] splay plugin is loaded — hyprgroups is incompatible with splay. Refusing to load.",
+                                             CHyprColor{1.0, 0.2, 0.2, 1.0}, 10000);
+                throw std::runtime_error("[hyprgroups] splay conflict");
+            }
+        }
+    }
 
     using Hyprlang::INT;
 
@@ -356,9 +378,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     // Refresh gradient textures on config reload
     configListener = Event::bus()->m_events.config.reloaded.listen([]() { refreshHyprGroupsBarGradients(); });
 
-    // Handle pre-existing groups
+    // Prune tab-order cache when a workspace is destroyed so recycled
+    // workspace IDs don't inherit stale entries.
+    workspaceRemovedListener = Event::bus()->m_events.workspace.removed.listen([](PHLWORKSPACEREF wsref) {
+        if (auto* ws = wsref.get())
+            s_tabOrderCache.erase(ws->m_id);
+    });
+
+    // Handle pre-existing groups. Don't skip hidden windows — non-current
+    // group members are hidden by upstream, but they still need their bar
+    // swapped. Otherwise they keep the built-in CHyprGroupBarDecoration
+    // until a group operation happens to re-trigger the hook.
     for (auto& w : g_pCompositor->m_windows) {
-        if (!w || !w->m_group || !w->m_isMapped || w->isHidden())
+        if (!w || !w->m_group || !w->m_isMapped)
             continue;
         auto* deco = w->getDecorationByType(DECORATION_GROUPBAR);
         if (deco && deco->getDisplayName() != "HyprGroupsBar") {
@@ -377,20 +409,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
 APICALL EXPORT void PLUGIN_EXIT() {
     configListener.reset();
+    workspaceRemovedListener.reset();
 
     // Unhook FIRST — prevents new CHyprGroupsBar instances from being created
     // between our cleanup and dlclose.
     if (g_applyDecoHook)
         g_applyDecoHook->unhook();
 
-    // Destroy gradient textures before dlclose unmaps our code.
-    if (g_pHyprRenderer && s_tGradientActive->m_texID != 0) {
-        g_pHyprRenderer->makeEGLCurrent();
-        s_tGradientActive->destroyTexture();
-        s_tGradientInactive->destroyTexture();
-        s_tGradientLockedActive->destroyTexture();
-        s_tGradientLockedInactive->destroyTexture();
-    }
+    // Release gradient textures before dlclose unmaps our code.
+    // CGLTexture destructor handles EGL context + GL resource cleanup.
+    s_tGradientActive.reset();
+    s_tGradientInactive.reset();
+    s_tGradientLockedActive.reset();
+    s_tGradientLockedInactive.reset();
 
     for (auto& w : g_pCompositor->m_windows) {
         if (!w)

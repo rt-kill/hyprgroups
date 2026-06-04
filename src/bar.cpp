@@ -17,14 +17,17 @@
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <algorithm>
+#include <linux/input-event-codes.h>
 #include <pango/pangocairo.h>
 
 // Our own gradient textures (separate from the built-in's statics).
 // Non-static: PLUGIN_EXIT needs access to destroy them before dlclose.
-SP<CTexture> s_tGradientActive         = makeShared<CTexture>();
-SP<CTexture> s_tGradientInactive       = makeShared<CTexture>();
-SP<CTexture> s_tGradientLockedActive   = makeShared<CTexture>();
-SP<CTexture> s_tGradientLockedInactive = makeShared<CTexture>();
+// Null-init: created lazily in refreshHyprGroupsBarGradients() since
+// g_pHyprRenderer isn't available at static init time.
+SP<Render::ITexture> s_tGradientActive;
+SP<Render::ITexture> s_tGradientInactive;
+SP<Render::ITexture> s_tGradientLockedActive;
+SP<Render::ITexture> s_tGradientLockedInactive;
 
 constexpr int BAR_TEXT_PAD = 2;
 
@@ -32,7 +35,7 @@ CHyprGroupsBar::CHyprGroupsBar(PHLWINDOW pWindow) : IHyprWindowDecoration(pWindo
     static auto PENABLED   = CConfigValue<Hyprlang::INT>("plugin:hyprgroups:bar:enabled");
     static auto PGRADIENTS = CConfigValue<Hyprlang::INT>("group:groupbar:gradients");
 
-    if (s_tGradientActive->m_texID == 0 && *PENABLED && *PGRADIENTS)
+    if ((!s_tGradientActive || !s_tGradientActive->ok()) && *PENABLED && *PGRADIENTS)
         refreshHyprGroupsBarGradients();
 }
 
@@ -132,10 +135,10 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
     static auto PGRADIENTROUNDINGPOWER     = CConfigValue<Hyprlang::FLOAT>("group:groupbar:gradient_rounding_power");
     static auto PGRADIENTROUNDINGONLYEDGES = CConfigValue<Hyprlang::INT>("group:groupbar:gradient_round_only_edges");
     static auto PROUNDONLYEDGES            = CConfigValue<Hyprlang::INT>("group:groupbar:round_only_edges");
-    static auto PGROUPCOLACTIVE            = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.active");
-    static auto PGROUPCOLINACTIVE          = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.inactive");
-    static auto PGROUPCOLACTIVELOCKED      = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.locked_active");
-    static auto PGROUPCOLINACTIVELOCKED    = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.locked_inactive");
+    static auto PGROUPCOLACTIVE            = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.active");
+    static auto PGROUPCOLINACTIVE          = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.inactive");
+    static auto PGROUPCOLACTIVELOCKED      = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.locked_active");
+    static auto PGROUPCOLINACTIVELOCKED    = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.locked_inactive");
     static auto POUTERGAP                  = CConfigValue<Hyprlang::INT>("group:groupbar:gaps_out");
     static auto PINNERGAP                  = CConfigValue<Hyprlang::INT>("group:groupbar:gaps_in");
     static auto PKEEPUPPERGAP              = CConfigValue<Hyprlang::INT>("group:groupbar:keep_upper_gap");
@@ -147,10 +150,10 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
     static auto PCOLVISIBLE       = CConfigValue<Hyprlang::INT>("plugin:hyprgroups:bar:col.visible");
     static auto PCOLLOCKEDVISIBLE = CConfigValue<Hyprlang::INT>("plugin:hyprgroups:bar:col.locked_visible");
 
-    auto* const GROUPCOLACTIVE         = sc<CGradientValueData*>((PGROUPCOLACTIVE.ptr())->getData());
-    auto* const GROUPCOLINACTIVE       = sc<CGradientValueData*>((PGROUPCOLINACTIVE.ptr())->getData());
-    auto* const GROUPCOLACTIVELOCKED   = sc<CGradientValueData*>((PGROUPCOLACTIVELOCKED.ptr())->getData());
-    auto* const GROUPCOLINACTIVELOCKED = sc<CGradientValueData*>((PGROUPCOLINACTIVELOCKED.ptr())->getData());
+    auto* const GROUPCOLACTIVE         = sc<Config::CGradientValueData*>(PGROUPCOLACTIVE.ptr());
+    auto* const GROUPCOLINACTIVE       = sc<Config::CGradientValueData*>(PGROUPCOLINACTIVE.ptr());
+    auto* const GROUPCOLACTIVELOCKED   = sc<Config::CGradientValueData*>(PGROUPCOLACTIVELOCKED.ptr());
+    auto* const GROUPCOLINACTIVELOCKED = sc<Config::CGradientValueData*>(PGROUPCOLINACTIVELOCKED.ptr());
 
     const auto ASSIGNEDBOX = assignedBoxGlobal();
 
@@ -176,6 +179,14 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
     for (int i = 0; i < barsToDraw; ++i) {
         const auto WINDOWINDEX = *PSTACKED ? m_dwGroupMembers.size() - i - 1 : i;
         auto       tabWindow   = m_dwGroupMembers[WINDOWINDEX].lock();
+        if (!tabWindow) {
+            // Advance offset even for expired refs so remaining tabs don't shift
+            if (*PSTACKED)
+                yoff += ONEBARHEIGHT;
+            else
+                xoff += *PINNERGAP + m_barWidth;
+            continue;
+        }
 
         // === Indicator bar ===
         CBox rect = {ASSIGNEDBOX.x + xoff - pMonitor->m_position.x + m_window->m_floatingOffset.x,
@@ -201,7 +212,7 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
             if (*PROUNDING) {
                 rectdata.round         = *PROUNDING;
                 rectdata.roundingPower = *PROUNDINGPOWER;
-                if (*PROUNDONLYEDGES) {
+                if (*PROUNDONLYEDGES && barsToDraw > 1) {
                     rectdata.round      = 0;
                     const double offset = *PROUNDING * 2;
                     if (i == 0) {
@@ -237,7 +248,7 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
                     if (*PGRADIENTROUNDING) {
                         bodydata.round         = *PGRADIENTROUNDING;
                         bodydata.roundingPower = *PGRADIENTROUNDINGPOWER;
-                        if (*PGRADIENTROUNDINGONLYEDGES) {
+                        if (*PGRADIENTROUNDINGONLYEDGES && barsToDraw > 1) {
                             bodydata.round          = 0;
                             const double offset = *PGRADIENTROUNDING * 2;
                             if (i == 0) {
@@ -255,7 +266,7 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
                 } else {
                     const auto GRADIENTTEX = (tabWindow == FOCUSED ? (GROUPLOCKED ? s_tGradientLockedActive : s_tGradientActive) :
                                                                      (GROUPLOCKED ? s_tGradientLockedInactive : s_tGradientInactive));
-                    if (GRADIENTTEX->m_texID) {
+                    if (GRADIENTTEX && GRADIENTTEX->ok()) {
                         CTexPassElement::SRenderData data;
                         data.tex  = GRADIENTTEX;
                         data.blur = blur;
@@ -264,7 +275,7 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
                         if (*PGRADIENTROUNDING) {
                             data.round         = *PGRADIENTROUNDING;
                             data.roundingPower = *PGRADIENTROUNDINGPOWER;
-                            if (*PGRADIENTROUNDINGONLYEDGES) {
+                            if (*PGRADIENTROUNDINGONLYEDGES && barsToDraw > 1) {
                                 data.round          = 0;
                                 const double offset = *PGRADIENTROUNDING * 2;
                                 if (i == 0) {
@@ -295,7 +306,7 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
                             .get();
 
                 // 3-state title: active text for focused AND visible tabs, inactive for hidden
-                SP<CTexture> titleTex;
+                SP<Render::ITexture> titleTex;
                 if (tabWindow == FOCUSED || tabWindow == CURRENT)
                     titleTex = GROUPLOCKED ? pTitleTex->m_texLockedActive : pTitleTex->m_texActive;
                 else
@@ -321,8 +332,7 @@ void CHyprGroupsBar::draw(PHLMONITOR pMonitor, float const& a) {
             xoff += *PINNERGAP + m_barWidth;
     }
 
-    if (*PRENDERTITLES)
-        invalidateTextures();
+    invalidateTextures();
 }
 
 CTitleTex* CHyprGroupsBar::textureFromTitle(const std::string& title) {
@@ -337,9 +347,12 @@ void CHyprGroupsBar::invalidateTextures() {
     m_titleTexs.titleTexs.clear();
 }
 
-static void renderGradientTo(SP<CTexture> tex, CGradientValueData* grad) {
+// Render a gradient into a cairo surface and return it as a texture.
+// Uses the renderer's createTexture(cairo_surface) factory, which handles
+// pixel format conversion (BGRA→RGBA swizzle) internally.
+static SP<Render::ITexture> renderGradient(Config::CGradientValueData* grad) {
     if (!Desktop::focusState()->monitor())
-        return;
+        return nullptr;
 
     const Vector2D& bufferSize = Desktop::focusState()->monitor()->m_pixelSize;
 
@@ -351,8 +364,7 @@ static void renderGradientTo(SP<CTexture> tex, CGradientValueData* grad) {
     cairo_paint(CAIRO);
     cairo_restore(CAIRO);
 
-    cairo_pattern_t* pattern;
-    pattern = cairo_pattern_create_linear(0, 0, 0, bufferSize.y);
+    cairo_pattern_t* pattern = cairo_pattern_create_linear(0, 0, 0, bufferSize.y);
 
     for (unsigned long i = 0; i < grad->m_colors.size(); i++) {
         cairo_pattern_add_color_stop_rgba(pattern, 1 - sc<double>(i + 1) / (grad->m_colors.size() + 1), grad->m_colors[i].r, grad->m_colors[i].g, grad->m_colors[i].b,
@@ -366,49 +378,48 @@ static void renderGradientTo(SP<CTexture> tex, CGradientValueData* grad) {
 
     cairo_surface_flush(CAIROSURFACE);
 
-    const auto DATA = cairo_image_surface_get_data(CAIROSURFACE);
-    tex->allocate();
-    tex->bind();
-    tex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    tex->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    tex->setTexParameter(GL_TEXTURE_SWIZZLE_R, GL_BLUE);
-    tex->setTexParameter(GL_TEXTURE_SWIZZLE_B, GL_RED);
-
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, bufferSize.x, bufferSize.y, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
+    auto tex = g_pHyprRenderer->createTexture(CAIROSURFACE);
 
     cairo_destroy(CAIRO);
     cairo_surface_destroy(CAIROSURFACE);
+
+    if (tex) {
+        tex->bind();
+        tex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        tex->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    return tex;
 }
 
 void refreshHyprGroupsBarGradients() {
     static auto PENABLED   = CConfigValue<Hyprlang::INT>("plugin:hyprgroups:bar:enabled");
     static auto PGRADIENTS = CConfigValue<Hyprlang::INT>("group:groupbar:gradients");
 
-    static auto PGROUPCOLACTIVE         = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.active");
-    static auto PGROUPCOLINACTIVE       = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.inactive");
-    static auto PGROUPCOLACTIVELOCKED   = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.locked_active");
-    static auto PGROUPCOLINACTIVELOCKED = CConfigValue<Hyprlang::CUSTOMTYPE>("group:groupbar:col.locked_inactive");
-    auto* const GROUPCOLACTIVE          = sc<CGradientValueData*>((PGROUPCOLACTIVE.ptr())->getData());
-    auto* const GROUPCOLINACTIVE        = sc<CGradientValueData*>((PGROUPCOLINACTIVE.ptr())->getData());
-    auto* const GROUPCOLACTIVELOCKED    = sc<CGradientValueData*>((PGROUPCOLACTIVELOCKED.ptr())->getData());
-    auto* const GROUPCOLINACTIVELOCKED  = sc<CGradientValueData*>((PGROUPCOLINACTIVELOCKED.ptr())->getData());
+    static auto PGROUPCOLACTIVE         = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.active");
+    static auto PGROUPCOLINACTIVE       = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.inactive");
+    static auto PGROUPCOLACTIVELOCKED   = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.locked_active");
+    static auto PGROUPCOLINACTIVELOCKED = CConfigValue<Config::IComplexConfigValue>("group:groupbar:col.locked_inactive");
+    auto* const GROUPCOLACTIVE          = sc<Config::CGradientValueData*>(PGROUPCOLACTIVE.ptr());
+    auto* const GROUPCOLINACTIVE        = sc<Config::CGradientValueData*>(PGROUPCOLINACTIVE.ptr());
+    auto* const GROUPCOLACTIVELOCKED    = sc<Config::CGradientValueData*>(PGROUPCOLACTIVELOCKED.ptr());
+    auto* const GROUPCOLINACTIVELOCKED  = sc<Config::CGradientValueData*>(PGROUPCOLINACTIVELOCKED.ptr());
 
-    g_pHyprRenderer->makeEGLCurrent();
+    if (!g_pHyprRenderer)
+        return;
 
-    if (s_tGradientActive->m_texID != 0) {
-        s_tGradientActive->destroyTexture();
-        s_tGradientInactive->destroyTexture();
-        s_tGradientLockedActive->destroyTexture();
-        s_tGradientLockedInactive->destroyTexture();
-    }
+    // Release old textures — CGLTexture destructor handles GL cleanup
+    s_tGradientActive.reset();
+    s_tGradientInactive.reset();
+    s_tGradientLockedActive.reset();
+    s_tGradientLockedInactive.reset();
 
     if (!*PENABLED || !*PGRADIENTS)
         return;
 
-    renderGradientTo(s_tGradientActive, GROUPCOLACTIVE);
-    renderGradientTo(s_tGradientInactive, GROUPCOLINACTIVE);
-    renderGradientTo(s_tGradientLockedActive, GROUPCOLACTIVELOCKED);
-    renderGradientTo(s_tGradientLockedInactive, GROUPCOLINACTIVELOCKED);
+    s_tGradientActive         = renderGradient(GROUPCOLACTIVE);
+    s_tGradientInactive       = renderGradient(GROUPCOLINACTIVE);
+    s_tGradientLockedActive   = renderGradient(GROUPCOLACTIVELOCKED);
+    s_tGradientLockedInactive = renderGradient(GROUPCOLINACTIVELOCKED);
 }
 
 bool CHyprGroupsBar::onBeginWindowDragOnDeco(const Vector2D& pos) {
@@ -475,8 +486,11 @@ bool CHyprGroupsBar::onMouseButtonOnDeco(const Vector2D& pos, const IPointer::SB
                                           0, std::max(0, (int)m_dwGroupMembers.size() - 1));
     static auto PFOLLOWMOUSE = CConfigValue<Hyprlang::INT>("input:follow_mouse");
 
-    if (e.button == 274) {
+    if (e.button == BTN_MIDDLE) {
+        static auto     PMIDDLECLICKCLOSE = CConfigValue<Hyprlang::INT>("group:groupbar:middle_click_close");
         static Vector2D pressedCursorPos;
+        if (!*PMIDDLECLICKCLOSE)
+            return true;
         if (e.state == WL_POINTER_BUTTON_STATE_PRESSED)
             pressedCursorPos = pos;
         else if (e.state == WL_POINTER_BUTTON_STATE_RELEASED && pressedCursorPos == pos) {

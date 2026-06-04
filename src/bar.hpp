@@ -52,7 +52,7 @@ class CHyprGroupsBar : public IHyprWindowDecoration {
 void refreshHyprGroupsBarGradients();
 
 // Gradient textures owned by bar.cpp, need cleanup in PLUGIN_EXIT
-extern SP<CTexture> s_tGradientActive;
-extern SP<CTexture> s_tGradientInactive;
-extern SP<CTexture> s_tGradientLockedActive;
-extern SP<CTexture> s_tGradientLockedInactive;
+extern SP<Render::ITexture> s_tGradientActive;
+extern SP<Render::ITexture> s_tGradientInactive;
+extern SP<Render::ITexture> s_tGradientLockedActive;
+extern SP<Render::ITexture> s_tGradientLockedInactive;
